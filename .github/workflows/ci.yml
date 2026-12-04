@@ -8,6 +8,7 @@ on:
   # request stacked on another one's branch, which then reads as CLEAN
   # with no checks at all (#26, tests/ci_triggers.rs).
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   # The merge queue's run: main plus the queued pull requests, the run that
   # decides whether they land. The queue reads ci-ok only from a workflow
   # that triggers here.
@@ -33,6 +34,7 @@ jobs:
   # answer is true, and ci-ok accepts their skip when, and only when, it is
   # false.
   changes:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     name: changes (does this need the full pipeline?)
     runs-on: ubuntu-latest
     outputs:
@@ -153,7 +155,7 @@ jobs:
       # runs it; PyYAML is installed above on macOS.
       - name: the one required check stands for every job
         shell: bash
-        run: bash ../rust-fs-core/scripts/ci-gate.sh
+        run: bash scripts/check-ready-ci-gate.sh
       # THE FOUR TIERS, EACH QUIET AND EACH UNDER A MEASURED BUDGET (#20).
       #
       # These four steps printed 627 of this job's 1,095 lines, and two of
@@ -258,6 +260,7 @@ jobs:
   # as failure is what stops this job becoming a green-for-no-work check, the
   # failure a CI audit across the sibling repositories was about.
   semver:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     # `chore check:semver`, spelled out because the workflow does not install chore: this tree's public API against the newest
     # version on crates.io, refusing a break the version in Cargo.toml does
     # not declare. Why, and what it cannot see, is at the top of
@@ -296,6 +299,7 @@ jobs:
   # tarball whose symlinks, names or binary are wrong fails here, before a
   # tag ships it.
   installed:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     name: installed (the packaged tool, against lzop)
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -351,7 +355,7 @@ jobs:
   ci-ok:
     name: ci-ok
     needs: [changes, test, semver, installed]
-    if: always()
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && always()
     runs-on: ubuntu-latest
     steps:
       # EVERY job in `needs`, read from `needs` itself. This step once named
