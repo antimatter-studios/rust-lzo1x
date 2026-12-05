@@ -201,7 +201,24 @@ const POST_LITERAL_MATCH_DISTANCE_BASE: usize = 2049;
 /// Returns [`Error::Malformed`] if the stream is truncated, contains an
 /// invalid token, back-references before the start of the output, or
 /// would decode to more than `max_out` bytes.
+///
+/// Bytes after the end-of-stream marker are ignored. Use
+/// [`decompress_with_len`] to see how much of `input` the stream used.
 pub fn decompress(input: &[u8], max_out: usize) -> Result<Vec<u8>> {
+    decompress_with_len(input, max_out).map(|(out, _)| out)
+}
+
+/// Decompress an LZO1X stream and report how many input bytes it used.
+///
+/// Returns the output and the number of bytes of `input` up to and
+/// including the end-of-stream marker. A caller that must reject bytes
+/// after the marker (liblzo's `LZO_E_INPUT_NOT_CONSUMED`) compares it
+/// with `input.len()`.
+///
+/// # Errors
+///
+/// The same as [`decompress`].
+pub fn decompress_with_len(input: &[u8], max_out: usize) -> Result<(Vec<u8>, usize)> {
     let mut d = Decoder {
         input,
         ip: 0,
@@ -209,7 +226,7 @@ pub fn decompress(input: &[u8], max_out: usize) -> Result<Vec<u8>> {
         max_out,
     };
     d.run()?;
-    Ok(d.out)
+    Ok((d.out, d.ip))
 }
 
 struct Decoder<'a> {
