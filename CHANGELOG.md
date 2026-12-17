@@ -9,6 +9,32 @@ pull request; a release gathers them into a section here.
 
 ## [Unreleased]
 
+## [0.5.0] — 2026-12-17
+
+### Added
+
+- **`decompress_with_len` reports how much input the stream used.** It returns
+  the output and the number of bytes up to and including the end-of-stream
+  marker, so a caller can reject bytes after it, as liblzo does with
+  `LZO_E_INPUT_NOT_CONSUMED`. `decompress` still ignores them.
+
+### Changed
+
+- **The `lzop` tool builds against rust-fs-core 0.7.1, and its release
+  publishes a linux-arm64 tarball.** The release workflow calls rust-fs-core
+  v0.7.1's release-cli, which packages, runs and attests a linux-arm64 build
+  beside the darwin-arm64 and linux-x86_64 ones. The library is unchanged and
+  still has no dependencies.
+
+- **The family's scripts run in place from rust-fs-core, and this repository
+  keeps no copy.** `scripts/core.sh` and `scripts/tier.sh` are gone; CI and
+  chores run `../rust-fs-core/scripts/NAME.sh` at the pinned version
+  (rust-fs-core 0.3.2, #212).
+- **A release's notes are its CHANGELOG section.** The release workflow
+  takes the GitHub release's body from `scripts/core.sh release-notes` and
+  refuses a tag the CHANGELOG does not describe, before anything is
+  published (rust-fs-core#209). It depends on rust-fs-core 0.3.1.
+
 ## [0.4.0] — 2026-10-06
 
 ### Changed
@@ -255,7 +281,8 @@ consumers are unaffected.
   stream. SquashFS has no write path at all, and btrfs writes uncompressed
   extents.
 
-[Unreleased]: https://github.com/antimatter-studios/rust-lzo1x/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/antimatter-studios/rust-lzo1x/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/antimatter-studios/rust-lzo1x/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/antimatter-studios/rust-lzo1x/compare/v0.3.2...v0.4.0
 [0.3.2]: https://github.com/antimatter-studios/rust-lzo1x/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/antimatter-studios/rust-lzo1x/compare/v0.3.0...v0.3.1
