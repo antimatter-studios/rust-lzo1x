@@ -568,3 +568,59 @@ fn the_reference_reads_our_leading_literal_runs() {
     }
     assert_eq!(ran, 6, "some leading-literal cases did not run");
 }
+
+/// A compressed block ends at its end-of-stream marker, not merely
+/// somewhere before the block's declared compressed length.
+///
+/// The reference tool refuses a block carrying bytes after the marker
+/// (`Compressed data violation`), even when the decoded payload and its
+/// Adler-32 are correct — those trailing bytes are damage in the block.
+/// Our `.lzo` reader must refuse the same block rather than accept a
+/// stream the reference rejects.
+#[test]
+#[ignore = "requires lzop"]
+fn a_compressed_block_with_bytes_after_the_end_marker_is_refused() {
+    let payload = b"A".repeat(100);
+    let mut block = lzo1x::compress(&payload);
+    block.push(0xAA);
+    let container = match wrap_lzop(&block, &payload) {
+        Wrapped::Container(c) => c,
+        Wrapped::NotRepresentable(why) => {
+            panic!("the fixture must shrink so the container can carry it: {why}")
+        }
+    };
+
+    // The reference is the oracle for whether the tail is valid. Require
+    // it to refuse this file first, so the test cannot pass by proving a
+    // difference that is not there.
+    let dir = std::env::temp_dir().join(format!(
+        "lzo1x-trailing-block-{}-{}",
+        std::process::id(),
+        payload.len()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let packed = dir.join("trailing.lzo");
+    std::fs::write(&packed, &container).unwrap();
+    let out = Command::new("lzop")
+        .arg("-t")
+        .arg(&packed)
+        .output()
+        .expect("run lzop; the oracle must be installed");
+    std::fs::remove_dir_all(&dir).ok();
+    assert!(
+        !out.status.success(),
+        "the reference accepted a block with bytes after the end marker; \
+         this fixture does not exercise the difference"
+    );
+
+    let mut r = container.as_slice();
+    let header = lzo1x::lzop::read_header(&mut r).expect("our header parser refused the fixture");
+    let mut decoded = Vec::new();
+    let result = lzo1x::lzop::decompress(&mut r, &mut decoded, &header);
+    assert!(
+        result.is_err(),
+        "our .lzo reader accepted a compressed block with trailing bytes that \
+         the reference refuses: {result:?}"
+    );
+}

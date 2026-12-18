@@ -536,10 +536,21 @@ where
             }
         }
         let data = if src < dst {
-            let data = crate::decompress(&payload, dst).map_err(|e| FileError::Block {
-                index,
-                reason: e.to_string(),
-            })?;
+            let (data, used) =
+                crate::decompress_with_len(&payload, dst).map_err(|e| FileError::Block {
+                    index,
+                    reason: e.to_string(),
+                })?;
+            if used != payload.len() {
+                return Err(FileError::Block {
+                    index,
+                    reason: format!(
+                        "its stream uses {used} of {} compressed bytes, leaving bytes after the \
+                         end-of-stream marker",
+                        payload.len()
+                    ),
+                });
+            }
             if data.len() != dst {
                 return Err(FileError::Block {
                     index,
