@@ -451,7 +451,8 @@ fn raw(m: &ArgMatches, files: &[PathBuf], output: Option<&Path>) -> Result<Outco
     };
     match output {
         Some(path) => {
-            std::fs::write(path, &out).map_err(|e| fail(path, e))?;
+            let mut file = create(path, m.get_flag("force"))?;
+            file.write_all(&out).map_err(|e| fail(path, e))?;
             Ok(Outcome::report(Json::object([
                 (
                     "input",
