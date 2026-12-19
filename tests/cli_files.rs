@@ -261,3 +261,65 @@ fn nothing_is_overwritten_or_guessed_at() {
     // A missing input.
     refused(lzo1x().arg(dir.join("absent")), "absent");
 }
+
+#[test]
+fn raw_output_is_not_replaced_without_force() {
+    let dir = scratch("raw-force");
+    let file = dir.join("in.bin");
+    let bytes = payload(10_000, 13);
+    write_file(&file, &bytes, 0o644, 1_700_000_000);
+
+    let compressed = dir.join("in.bin.lzo1x");
+    ok(lzo1x().arg("--raw").arg("-o").arg(&compressed).arg(&file));
+    let existing = dir.join("existing");
+    write_file(&existing, b"keep me", 0o644, 1_700_000_000);
+
+    refused(
+        lzo1x().arg("--raw").arg("-o").arg(&existing).arg(&file),
+        "exists",
+    );
+    assert_eq!(
+        std::fs::read(&existing).unwrap(),
+        b"keep me",
+        "refused raw compression replaced the existing file"
+    );
+
+    ok(lzo1x()
+        .args(["--raw", "-f", "-o"])
+        .arg(&existing)
+        .arg(&file));
+    assert_eq!(
+        std::fs::read(&existing).unwrap(),
+        std::fs::read(&compressed).unwrap(),
+        "-f raw compression did not write the block"
+    );
+
+    write_file(&existing, b"keep me", 0o644, 1_700_000_000);
+    refused(
+        lzo1x()
+            .args(["--raw", "-d", "--size"])
+            .arg(bytes.len().to_string())
+            .arg("-o")
+            .arg(&existing)
+            .arg(&compressed),
+        "exists",
+    );
+    assert_eq!(
+        std::fs::read(&existing).unwrap(),
+        b"keep me",
+        "refused raw decompression replaced the existing file"
+    );
+
+    ok(lzo1x()
+        .args(["--raw", "-d", "--size"])
+        .arg(bytes.len().to_string())
+        .arg("-f")
+        .arg("-o")
+        .arg(&existing)
+        .arg(&compressed));
+    assert_eq!(
+        std::fs::read(&existing).unwrap(),
+        bytes,
+        "-f raw decompression did not write the payload"
+    );
+}
