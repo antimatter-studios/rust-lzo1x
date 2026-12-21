@@ -786,4 +786,165 @@ mod tests {
             );
         }
     }
+
+    /// The extra field's checksum: Adler-32 (or CRC-32 with H_CRC32) of its
+    /// four-byte declared length and its bytes.
+    fn extra_checksum(flags: u32, extra: &[u8]) -> u32 {
+        let len = (extra.len() as u32).to_be_bytes();
+        if flags & flags::H_CRC32 != 0 {
+            crc32(crc32(0, &len), extra)
+        } else {
+            adler32(adler32(1, &len), extra)
+        }
+    }
+
+    /// [`extra_checksum`] for an extra field of `len` zero bytes, without
+    /// allocating the field itself.
+    fn zero_extra_checksum(flags: u32, zero_bytes: usize) -> u32 {
+        let len = (zero_bytes as u32).to_be_bytes();
+        let zeros = [0u8; 4096];
+        let mut sum = if flags & flags::H_CRC32 != 0 {
+            crc32(0, &len)
+        } else {
+            adler32(1, &len)
+        };
+        let mut left = zero_bytes;
+        while left > 0 {
+            let n = left.min(zeros.len());
+            sum = if flags & flags::H_CRC32 != 0 {
+                crc32(sum, &zeros[..n])
+            } else {
+                adler32(sum, &zeros[..n])
+            };
+            left -= n;
+        }
+        sum
+    }
+
+    fn header_with_extra(flags: u32, extra: &[u8], stored: u32) -> Vec<u8> {
+        let mut h = Header::new(b"extra", 0o100644, 1, 5);
+        h.flags |= flags::EXTRA_FIELD | flags;
+        let mut bytes = Vec::new();
+        write_header(&mut bytes, &h).unwrap();
+        bytes.extend_from_slice(&(extra.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(extra);
+        bytes.extend_from_slice(&stored.to_be_bytes());
+        bytes
+    }
+
+    #[test]
+    fn an_extra_field_with_a_matching_checksum_is_accepted() {
+        for flags in [0, flags::H_CRC32] {
+            let extra = b"extra-field-payload";
+            let stored = extra_checksum(flags, extra);
+            let bytes = header_with_extra(flags, extra, stored);
+            let mut r = bytes.as_slice();
+            let header = read_header(&mut r).unwrap();
+            assert_eq!(header.flags & flags::EXTRA_FIELD, flags::EXTRA_FIELD);
+            assert!(
+                r.is_empty(),
+                "the cursor did not end after the extra field's checksum"
+            );
+        }
+    }
+
+    #[test]
+    fn an_extra_field_with_a_mismatched_checksum_is_refused() {
+        for flags in [0, flags::H_CRC32] {
+            let extra = b"extra-field-payload";
+            let stored = extra_checksum(flags, extra) ^ 1;
+            let bytes = header_with_extra(flags, extra, stored);
+            let mut r = bytes.as_slice();
+            match read_header(&mut r) {
+                Err(FileError::Checksum { what }) => {
+                    assert!(
+                        what.contains("extra field"),
+                        "checksum error {what:?} does not name the extra field"
+                    );
+                }
+                other => panic!("expected an extra-field checksum error, got {other:?}"),
+            }
+        }
+    }
+
+    struct ExtraStream {
+        prefix: io::Cursor<Vec<u8>>,
+        zeros_left: usize,
+        tail: io::Cursor<Vec<u8>>,
+    }
+
+    impl Read for ExtraStream {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.prefix.read(buf)?;
+            if n > 0 {
+                return Ok(n);
+            }
+            if self.zeros_left > 0 {
+                let n = buf.len().min(self.zeros_left);
+                buf[..n].fill(0);
+                self.zeros_left -= n;
+                return Ok(n);
+            }
+            self.tail.read(buf)
+        }
+    }
+
+    #[test]
+    fn an_extra_field_of_the_maximum_length_is_accepted() {
+        let mut h = Header::new(b"extra", 0o100644, 1, 5);
+        h.flags |= flags::EXTRA_FIELD;
+        let mut prefix = Vec::new();
+        write_header(&mut prefix, &h).unwrap();
+        prefix.extend_from_slice(&(MAX_BLOCK as u32).to_be_bytes());
+        let stored = zero_extra_checksum(0, MAX_BLOCK);
+        let mut r = ExtraStream {
+            prefix: io::Cursor::new(prefix),
+            zeros_left: MAX_BLOCK,
+            tail: io::Cursor::new(stored.to_be_bytes().to_vec()),
+        };
+        let header = read_header(&mut r).expect("an extra field of MAX_BLOCK bytes is accepted");
+        assert_eq!(header.flags & flags::EXTRA_FIELD, flags::EXTRA_FIELD);
+        assert_eq!(r.zeros_left, 0);
+        assert_eq!(r.tail.position(), 4);
+    }
+
+    struct MustNotReadPayload {
+        prefix: io::Cursor<Vec<u8>>,
+    }
+
+    impl Read for MustNotReadPayload {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.prefix.position() < self.prefix.get_ref().len() as u64 {
+                return self.prefix.read(buf);
+            }
+            Err(io::Error::other(
+                "the reader read extra-field payload past the limit",
+            ))
+        }
+    }
+
+    #[test]
+    fn an_extra_field_above_the_maximum_length_is_refused_before_its_payload() {
+        let mut h = Header::new(b"extra", 0o100644, 1, 5);
+        h.flags |= flags::EXTRA_FIELD;
+        let mut prefix = Vec::new();
+        write_header(&mut prefix, &h).unwrap();
+        prefix.extend_from_slice(&((MAX_BLOCK + 1) as u32).to_be_bytes());
+        let mut r = MustNotReadPayload {
+            prefix: io::Cursor::new(prefix),
+        };
+        match read_header(&mut r) {
+            Err(FileError::Header(message)) => {
+                assert!(
+                    message.contains("extra field"),
+                    "header error {message:?} does not name the extra field"
+                );
+                assert!(
+                    message.contains(&MAX_BLOCK.to_string()),
+                    "header error {message:?} does not state the limit"
+                );
+            }
+            other => panic!("expected a header error for an oversized extra field, got {other:?}"),
+        }
+    }
 }
