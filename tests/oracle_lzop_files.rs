@@ -145,3 +145,43 @@ fn what_lzop_writes_lzo1x_tests_lists_and_decompresses() {
         }
     }
 }
+
+#[test]
+#[ignore = "needs lzop; CI runs it with --ignored"]
+fn what_lzop_writes_as_a_multipart_archive_lzo1x_tests_lists_and_decompresses() {
+    let dir = scratch("lzop-multipart");
+    let parts = vec![
+        ("m1.bin", payload(300_000, 31)),
+        ("m2.bin", payload(1_000, 32)),
+        ("m3.bin", payload(400_000, 33)),
+    ];
+    let files: Vec<PathBuf> = parts
+        .iter()
+        .map(|(name, bytes)| write(&dir, name, bytes))
+        .collect();
+    let archive = dir.join("archive.lzo");
+    let made = ok(Command::new("lzop").arg("-c").args(&files));
+    std::fs::write(&archive, &made.stdout).unwrap();
+
+    ok(lzo1x().arg("-t").arg(&archive));
+    let listed = String::from_utf8_lossy(&ok(lzo1x().arg("-l").arg(&archive)).stdout).into_owned();
+    let total: usize = parts.iter().map(|(_, bytes)| bytes.len()).sum();
+    assert!(
+        listed.contains(&format!("\t{total}\t")),
+        "-l does not total every part ({total} uncompressed bytes):\n{listed}"
+    );
+    assert!(
+        listed.contains(parts[0].0),
+        "-l does not name the first part:\n{listed}"
+    );
+
+    let mut expected = Vec::new();
+    for (_, bytes) in &parts {
+        expected.extend_from_slice(bytes);
+    }
+    let back = ok(lzo1x().args(["-d", "-c"]).arg(&archive));
+    assert!(
+        back.stdout == expected,
+        "we decompress different bytes from lzop's multipart archive"
+    );
+}

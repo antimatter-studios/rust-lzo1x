@@ -631,4 +631,94 @@ mod tests {
             Err(FileError::Truncated)
         ));
     }
+
+    /// Two complete `.lzo` members back to back, both marked MULTIPART.
+    fn multipart_file() -> (Vec<u8>, Vec<u8>, Vec<u8>, usize) {
+        let first: Vec<u8> = (0..100u32).map(|i| (i % 251) as u8).collect();
+        let second: Vec<u8> = (0..700_000u32).map(|i| (i % 241) as u8).collect();
+
+        let mut first_header = Header::new(b"first", 0o100600, 1, 5);
+        first_header.flags |= flags::MULTIPART;
+        let mut file = Vec::new();
+        compress(&mut first.as_slice(), &mut file, &first_header).unwrap();
+        let split = file.len();
+
+        let mut second_header = Header::new(b"second", 0o100640, 2, 5);
+        second_header.flags |= flags::MULTIPART;
+        let mut second_part = Vec::new();
+        compress(&mut second.as_slice(), &mut second_part, &second_header).unwrap();
+        file.extend_from_slice(&second_part);
+        (file, first, second, split)
+    }
+
+    #[test]
+    fn a_multipart_file_round_trips_and_damage_is_found() {
+        let (file, first, second, split) = multipart_file();
+
+        let mut r = file.as_slice();
+        let header = read_header(&mut r).expect("a multi-part header must be accepted");
+        assert_eq!(header.flags & flags::MULTIPART, flags::MULTIPART);
+        let mut out = Vec::new();
+        let totals = decompress(&mut r, &mut out, &header).unwrap();
+        let mut expected = first.clone();
+        expected.extend_from_slice(&second);
+        assert_eq!(out, expected);
+        assert_eq!(totals.uncompressed, expected.len() as u64);
+        assert_eq!(totals.blocks, 4);
+        assert_eq!(totals.compressed, {
+            let mut r = file.as_slice();
+            let header = read_header(&mut r).unwrap();
+            scan(&mut r, &header).unwrap().compressed
+        });
+
+        let mut r = file.as_slice();
+        let header = read_header(&mut r).unwrap();
+        assert_eq!(scan(&mut r, &header).unwrap(), totals);
+
+        // The second member's header checksum is checked.
+        let mut damaged = file.clone();
+        let second_header_len = 38 + b"second".len();
+        damaged[split + second_header_len - 1] ^= 1;
+        let mut r = damaged.as_slice();
+        let header = read_header(&mut r).unwrap();
+        assert!(matches!(
+            decompress(&mut r, &mut io::sink(), &header),
+            Err(FileError::Checksum { .. })
+        ));
+        let mut r = damaged.as_slice();
+        let header = read_header(&mut r).unwrap();
+        assert!(matches!(
+            scan(&mut r, &header),
+            Err(FileError::Checksum { .. })
+        ));
+
+        // The second member's first block checksum is checked.
+        let mut damaged = file.clone();
+        damaged[split + second_header_len + 8] ^= 1;
+        let mut r = damaged.as_slice();
+        let header = read_header(&mut r).unwrap();
+        assert!(matches!(
+            decompress(&mut r, &mut io::sink(), &header),
+            Err(FileError::Checksum { .. })
+        ));
+
+        // A cut through the next header, its block header, or its end marker
+        // is a truncated part.
+        for (what, cut) in [
+            ("header", split + 3),
+            ("block", split + second_header_len + 8),
+            ("end marker", file.len() - 2),
+        ] {
+            let truncated = &file[..cut];
+            let mut r = truncated;
+            let header = read_header(&mut r).unwrap();
+            assert!(
+                matches!(
+                    decompress(&mut r, &mut io::sink(), &header),
+                    Err(FileError::Truncated)
+                ),
+                "{what}: truncated part was not reported as truncated"
+            );
+        }
+    }
 }
