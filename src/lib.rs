@@ -1,14 +1,18 @@
-//! Pure-Rust LZO1X decompressor.
+//! Pure-Rust LZO1X compressor and decompressor.
 //!
 //! LZO1X is the byte-stream format produced by the LZO family of
-//! compressors (LZO1X-1, LZO1X-999, …). All LZO1X-* encoders share one
-//! decode grammar, so a single decoder handles every variant. The format
-//! shows up in SquashFS (compression id 3), Btrfs compressed extents,
-//! JFFS2, and kernel crash dumps.
+//! compressors (LZO1X-1, LZO1X-1-15, LZO1X-999, …). All LZO1X-* encoders
+//! share one decode grammar, so a single decoder handles every variant.
+//! The format shows up in SquashFS (compression id 3), Btrfs compressed
+//! extents, JFFS2, and kernel crash dumps.
 //!
-//! This crate decodes only. There is no compressor — the decode grammar
-//! is small and fully published, while a competitive encoder is a much
-//! larger undertaking with no consumer in sight.
+//! [`compress`] encodes raw LZO1X blocks with this crate's own encoder, a
+//! deliberate subset of the grammar; [`decompress`] decodes any stream
+//! that follows the grammar, and [`decompress_with_len`] also reports how
+//! many input bytes the stream used. The [`lzop`] module reads and writes
+//! `.lzo` files — the container the reference `lzop` tool reads and
+//! writes — with per-block checksums and the file's name, mode and
+//! modification time.
 //!
 //! # Provenance
 //!
@@ -22,6 +26,9 @@
 //! A byte-stream format is a set of facts, not an expressive work, and
 //! this crate implements one from its published description. It carries
 //! no code from any other LZO implementation.
+//!
+//! The encoder needed no external source at all: it is this crate's own
+//! decoder run backwards, emitting a deliberate subset of the grammar.
 //!
 //! # The grammar
 //!
@@ -77,11 +84,18 @@
 //!
 //! The decoder is bounds-checked at every step and returns
 //! [`Error::Malformed`] on any malformed token rather than panicking, so
-//! it is safe to run on untrusted input. It contains no `unsafe`.
+//! it is safe to run on untrusted input. The encoder is infallible. Both
+//! contain no `unsafe`.
 //!
 //! # Example
 //!
 //! ```
+//! // Compression and decompression round-trip.
+//! let packed = lzo1x::compress(b"the quick brown fox");
+//! let (out, used) = lzo1x::decompress_with_len(&packed, 19).unwrap();
+//! assert_eq!(&out, b"the quick brown fox");
+//! assert_eq!(used, packed.len());
+//!
 //! // Four literal bytes via the bootstrap run, then the end-of-stream marker.
 //! let stream = [21u8, b'a', b'b', b'c', b'd', 0x11, 0x00, 0x00];
 //! let out = lzo1x::decompress(&stream, 4).unwrap();

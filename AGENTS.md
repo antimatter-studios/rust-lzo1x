@@ -3,10 +3,11 @@
 A pure-Rust LZO1X compressor and decompressor, published as `rust-lzo1x`: no C
 bindings, no `unsafe` (`#![forbid(unsafe_code)]`), no dependencies. One decoder
 handles every LZO1X-\* variant, because they share one decode grammar; the
-encoder emits a deliberate subset of it. A small CLI works on raw blocks. The
-input is untrusted — filesystem readers hand it blocks lifted straight off an
-image — so every step is bounds-checked and a corrupt stream is an error, never
-a panic or an unbounded allocation.
+encoder emits a deliberate subset of it. The `lzo1x` CLI handles `.lzo` files
+the way `gzip` handles `.gz` files, with `--raw` as the separate raw-block
+mode. The input is untrusted — filesystem readers hand it blocks lifted
+straight off an image — so every step is bounds-checked and a corrupt stream
+is an error, never a panic or an unbounded allocation.
 
 This file is the fast path for an agent picking up work here. It points at the
 existing docs rather than duplicating them:
