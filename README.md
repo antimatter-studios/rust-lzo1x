@@ -53,7 +53,7 @@ and return.
 | | |
 |---|---|
 | Variants decoded | LZO1X-1, LZO1X-1-15, LZO1X-999 (one shared grammar) |
-| Encoder output | LZO1X, using two of the four match buckets (see below) |
+| Encoder output | LZO1X, using all four match buckets (see below) |
 | Dependencies | none (the command-line tool, behind the `cli` feature, uses clap and the family's shared CLI plumbing) |
 | `unsafe` | none (`#![forbid(unsafe_code)]`) |
 | Untrusted input | safe — bounds-checked at every step, errors instead of panicking |
@@ -65,10 +65,11 @@ end-of-stream marker, not from that bound.
 
 ### About the encoder
 
-It emits two of the format's four match buckets: one for distances up to 16384
-and one above. The two omitted buckets encode a short match one byte more
-cheaply, so leaving them out costs ratio, not correctness — and halves the
-number of field-packing paths that can be got wrong.
+It emits the format's four match buckets: A for 5..=8 byte matches and B for
+3..=4 byte matches at distances up to 2048, C for other matches up to 16384
+and D above. Buckets A and B carry the distance in one byte where bucket C
+needs two, so each short match they encode is one byte smaller. Matches
+outside their length or distance limits still use C or D.
 
 `compress` is infallible. An input with no exploitable redundancy comes back
 larger than it went in; there is a per-literal-run overhead the format cannot
