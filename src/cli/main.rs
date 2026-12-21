@@ -66,7 +66,9 @@ fn command() -> Cmd {
              `lzo1x FILE` makes FILE.lzo and removes FILE, `lzo1x -d FILE.lzo` gives FILE \
              back with its mode and modification time, -k keeps the input, -c writes to \
              standard output, and with no FILE it filters standard input to standard \
-             output. The files are the ones lzop reads and writes.\n\n\
+             output. The files are the ones lzop reads and writes. Multi-part .lzo \
+             archives are read in order: -d writes every member's bytes, -t checks every \
+             member, and -l totals every member.\n\n\
              --raw works on one raw LZO1X block instead: no header, no checksums, which is \
              what a btrfs extent or a SquashFS block holds. Its size is not in the stream, \
              so --raw -d needs --size.",

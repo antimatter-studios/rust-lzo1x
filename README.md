@@ -29,8 +29,12 @@ lzo1x --raw -d --size 4096 -o output.bin block.lzo1x   # a raw block's size is n
 
 The `.lzo` files are the ones `lzop` reads and writes: `lzop` tests and
 decompresses what `lzo1x` writes, and `lzo1x` reads what `lzop` writes at any
-level and with either checksum (`tests/oracle_lzop_files.rs`). The container was
-implemented from files `lzop` wrote, measured byte by byte, not from its code.
+level and with either checksum (`tests/oracle_lzop_files.rs`). A multi-part
+`.lzo` archive — the members `lzop -c FILE...` writes back to back, each
+header marked `MULTIPART` — is read in order: `lzo1x -d` writes every member's
+bytes, `-t` checks every member, and `-l` totals every member. The container
+was implemented from files `lzop` wrote, measured byte by byte, not from its
+code.
 
 Install it with `brew install antimatter-studios/tap/rust-lzo1x`, or download
 the tarball attached to each GitHub release (an install prefix: `bin/`, man
