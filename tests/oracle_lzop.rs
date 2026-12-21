@@ -500,6 +500,42 @@ fn the_reference_reads_what_we_emit() {
     );
 }
 
+/// Blocks of `stride` bytes opening with `marker` followed by a
+/// block-specific byte, so every block after the first starts with one
+/// match of `marker.len()` bytes at distance `stride`, with the rest of
+/// the block a compressible run so the reference can carry the block.
+fn short_match_blocks(marker: &[u8], blocks: usize, stride: usize) -> Vec<u8> {
+    assert!(stride > marker.len() + 1);
+    let mut data = Vec::with_capacity(blocks * stride);
+    for block in 0..blocks {
+        data.extend_from_slice(marker);
+        data.push(block as u8);
+        data.extend(std::iter::repeat_n(b'A', stride - marker.len() - 1));
+    }
+    data
+}
+
+/// Inputs whose matches fall in bucket A (lengths 5..=8) and bucket B
+/// (lengths 3..=4) at distances up to 2048: the two short-distance
+/// buckets this encoder now emits.
+#[test]
+#[ignore = "requires lzop"]
+fn the_reference_reads_our_short_distance_matches() {
+    let mut ran = 0;
+    for (marker, blocks, stride) in [
+        (b"WXYZ".as_slice(), 64usize, 64usize),
+        (b"WXYZ".as_slice(), 17, 2048),
+        (b"WXYZ12".as_slice(), 64, 64),
+        (b"MATCH123".as_slice(), 17, 2048),
+    ] {
+        let payload = short_match_blocks(marker, blocks, stride);
+        if assert_reference_reads_our_stream(&payload) {
+            ran += 1;
+        }
+    }
+    assert_eq!(ran, 4, "some short-distance oracle cases did not run");
+}
+
 /// Back-reference distances at and either side of the boundary between
 /// the two match buckets this encoder uses.
 ///

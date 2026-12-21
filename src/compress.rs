@@ -498,4 +498,118 @@ mod tests {
             packed.len()
         );
     }
+
+    /// The exact bucket and field layout for every match length and the
+    /// distances at and either side of both bucket boundaries, with every
+    /// inline trailing-literal count. Bucket A is `1 L L D D D S S` and
+    /// bucket B is `0 1 L D D D S S`; both carry the distance in one
+    /// extension byte, so a match they can express costs two bytes rather
+    /// than bucket C's three.
+    #[test]
+    fn emitted_short_matches_use_buckets_a_and_b() {
+        for len in MIN_MATCH..=8 {
+            for dist in [1usize, 2048, 2049, 16384, 16385] {
+                for inline in 0..=MAX_INLINE_LITERALS {
+                    let mut out = Vec::new();
+                    emit_match(&mut out, len, dist, inline);
+                    let t = out[0];
+                    let short = dist <= 2048;
+                    if short && len <= 4 {
+                        assert!(
+                            (64..=127).contains(&t),
+                            "len {len}, dist {dist}: expected bucket B, got {t:#04x}"
+                        );
+                    } else if short {
+                        assert!(
+                            t >= 128,
+                            "len {len}, dist {dist}: expected bucket A, got {t:#04x}"
+                        );
+                    } else {
+                        assert!(
+                            t < 64,
+                            "len {len}, dist {dist}: expected bucket C or D, got {t:#04x}"
+                        );
+                    }
+                    if short {
+                        assert_eq!(out.len(), 2, "len {len}, dist {dist}: bits {t:#04x}");
+                        assert_eq!(usize::from(t & 3), inline, "inline count must ride in SS");
+                        let h = out[1] as usize;
+                        let decoded_dist = (h << 3) + usize::from((t >> 2) & 7) + 1;
+                        assert_eq!(decoded_dist, dist, "dist does not round-trip");
+                        let decoded_len = if len <= 4 {
+                            3 + usize::from((t >> 5) & 1)
+                        } else {
+                            5 + usize::from((t >> 5) & 3)
+                        };
+                        assert_eq!(decoded_len, len, "len does not round-trip");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Every emitted short-distance match decodes back through this
+    /// crate's decoder across match lengths 3..=8 and distances 1, 2048,
+    /// 2049, 16384 and 16385, with every inline trailing-literal count.
+    #[test]
+    fn emitted_short_matches_round_trip_across_lengths_and_distances() {
+        for len in MIN_MATCH..=8 {
+            for dist in [1usize, 2048, 2049, 16384, 16385] {
+                for inline in 0..=MAX_INLINE_LITERALS {
+                    let prefix = vec![b'A'; dist];
+                    let trailing: Vec<u8> = (0..inline).map(|i| b'Z' + i as u8).collect();
+                    let mut stream = Vec::new();
+                    emit_leading_literals(&mut stream, &prefix);
+                    emit_match(&mut stream, len, dist, inline);
+                    stream.extend_from_slice(&trailing);
+                    emit_end_of_stream(&mut stream);
+
+                    let mut expected = prefix;
+                    expected.extend(std::iter::repeat_n(b'A', len));
+                    expected.extend_from_slice(&trailing);
+                    let decoded = decompress(&stream, expected.len()).unwrap();
+                    assert_eq!(decoded, expected, "len {len}, dist {dist}, inline {inline}");
+                }
+            }
+        }
+    }
+
+    /// Blocks of `stride` bytes, each opening with the same four-byte
+    /// marker followed by a block-specific byte, so each block after the
+    /// first is one four-byte match at distance `stride`. The filler is
+    /// deterministic noise; its trigrams hash into the small table often
+    /// enough to contribute five further three-byte matches at distances
+    /// within 2048 as well.
+    fn blocks_with_four_byte_matches(blocks: usize, stride: usize) -> Vec<u8> {
+        assert!(stride >= 5);
+        let mut data = Vec::with_capacity(blocks * stride);
+        let mut state = 0x9E37_79B9u32;
+        for block in 0..blocks {
+            data.extend_from_slice(b"WXYZ");
+            data.push(block as u8);
+            while data.len() < (block + 1) * stride {
+                state = state.wrapping_mul(1103515245).wrapping_add(12345);
+                data.push((state >> 16) as u8);
+            }
+        }
+        data
+    }
+
+    /// A fixture with repeated four-byte matches at distance 2048 emits
+    /// each in bucket B rather than bucket C, one byte shorter per match
+    /// than the encoder emitted before buckets A and B existed.
+    #[test]
+    fn short_distance_matches_shrink_the_stream_by_one_byte_each() {
+        const BLOCKS: usize = 8;
+        const ELIGIBLE_MATCHES: usize = 12;
+        const OLD_LENGTH: usize = 16_471;
+        let input = blocks_with_four_byte_matches(BLOCKS, 2048);
+        round_trip(&input);
+        let packed = compress(&input);
+        assert_eq!(
+            packed.len(),
+            OLD_LENGTH - ELIGIBLE_MATCHES,
+            "expected one byte saved for each of the {ELIGIBLE_MATCHES} short matches"
+        );
+    }
 }
