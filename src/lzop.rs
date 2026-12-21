@@ -24,7 +24,12 @@
 //! mtime          u32 + u32 seconds, low then high                (high: version >= 0x0940)
 //! name           u8 + n    the file's name, without its directory
 //! checksum       u32       Adler-32 (or CRC-32 with H_CRC32) of everything from `version`
-//! extra field    u32 + n + u32, only when flags has EXTRA_FIELD
+//! extra field    u32 + n + u32, only when flags has EXTRA_FIELD:
+//!                 n at most MAX_BLOCK (64 MiB), with the length,
+//!                 the n bytes, and their Adler-32 (or CRC-32 with
+//!                 H_CRC32) checksum that covers the length and bytes
+//!                 in that order; a reader rejects n > MAX_BLOCK
+//!                 before reading any of the n bytes
 //!
 //! then for each block:
 //! uncompressed   u32       0 ends the file
@@ -375,10 +380,26 @@ fn read_header_after_magic<R: Read>(input: &mut R) -> Result<Header, FileError> 
         });
     }
     if flags & flags::EXTRA_FIELD != 0 {
-        let len = read_u32(r.inner)? as usize;
-        let mut extra = vec![0u8; len.min(MAX_BLOCK)];
+        let len = read_u32(r.inner)?;
+        if len as usize > MAX_BLOCK {
+            return Err(FileError::Header(format!(
+                "the extra field declares {len} bytes, more than the {MAX_BLOCK} a reader accepts"
+            )));
+        }
+        let mut extra = vec![0u8; len as usize];
         r.inner.read_exact(&mut extra)?;
-        let _sum = read_u32(r.inner)?;
+        let stored = read_u32(r.inner)?;
+        let len_bytes = len.to_be_bytes();
+        let computed = if flags & flags::H_CRC32 != 0 {
+            crc32(crc32(0, &len_bytes), &extra)
+        } else {
+            adler32(adler32(1, &len_bytes), &extra)
+        };
+        if stored != computed {
+            return Err(FileError::Checksum {
+                what: "the extra field".into(),
+            });
+        }
     }
     Ok(Header {
         version,
