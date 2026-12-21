@@ -24,20 +24,21 @@
 //! cross-validation against the reference tool, which decompresses what
 //! this module produces.
 //!
-//! # The subset this encoder emits
+//! # The buckets this encoder emits
 //!
-//! Two of the four match buckets, and both literal forms:
+//! All four match buckets, and both literal forms:
 //!
-//! | bucket | command byte  | used for                          |
-//! |--------|---------------|-----------------------------------|
-//! | C      | `0 0 1 LLLLL` | every match with distance ≤ 16384  |
-//! | D      | `0 0 0 1 HLLL`| every match with distance > 16384  |
+//! | bucket | command byte   | used for                                         |
+//! |--------|----------------|--------------------------------------------------|
+//! | A      | `1 L L D D D S S` | matches of length 5..=8 at distance 1..=2048   |
+//! | B      | `0 1 L D D D S S` | matches of length 3..=4 at distance 1..=2048   |
+//! | C      | `0 0 1 L L L L L` | other matches with distance ≤ 16384           |
+//! | D      | `0 0 0 1 H L L L` | every match with distance > 16384             |
 //!
-//! The two short-distance buckets (`1 LLDDDSS` and `0 1 LDDDSS`) encode
-//! a 3..8 byte match one byte more cheaply than bucket C does. Leaving
-//! them out costs ratio, not correctness, and keeps the number of
-//! encoding paths — each of which is a place to get the field packing
-//! wrong — at two instead of four.
+//! Buckets A and B carry the distance in one extension byte rather than
+//! bucket C's two-byte LE16 operand, so a match they can express costs
+//! two bytes instead of three. Their low two bits carry the inline
+//! trailing-literal count as `SS`, like bucket C's operand does.
 
 use crate::{LONG_MATCH_DISTANCE_BASE, ZERO_RUN_INCREMENT};
 
@@ -57,8 +58,12 @@ const MAX_MATCH: usize = 1 << 16;
 /// reaches `16384 + (1 << 14) + 16383`.
 const MAX_DISTANCE: usize = LONG_MATCH_DISTANCE_BASE + (1 << 14) + 0x3FFF;
 
-/// Largest distance bucket C can express, and therefore the boundary
-/// between the two encoding paths.
+/// Largest distance buckets A and B can express: one extension byte
+/// contributes `H << 3`, plus the command byte's three distance bits,
+/// plus the one-based distance.
+const MAX_SHORT_MATCH_DISTANCE: usize = (0xFF << 3) + 0x7 + 1;
+
+/// Largest distance bucket C can express.
 const MAX_BUCKET_C_DISTANCE: usize = 1 << 14;
 
 /// Number of trailing bytes always left as literals.
@@ -310,7 +315,20 @@ fn emit_match(out: &mut Vec<u8>, len: usize, dist: usize, inline: usize) {
     debug_assert!((1..=MAX_DISTANCE).contains(&dist));
     debug_assert!(inline <= MAX_INLINE_LITERALS);
 
-    if dist <= MAX_BUCKET_C_DISTANCE {
+    if dist <= MAX_SHORT_MATCH_DISTANCE && len <= 8 {
+        // A is 1 L L D D D S S (length 5..=8) and B is
+        // 0 1 L D D D S S (length 3..=4). Both carry the distance in
+        // the next byte: three bits in the command and five above it.
+        let distance = dist - 1;
+        let command = if len <= 4 {
+            0x40 | ((len - 3) as u8) << 5
+        } else {
+            0x80 | ((len - 5) as u8) << 5
+        } | ((distance & 0x7) as u8) << 2
+            | inline as u8;
+        out.push(command);
+        out.push((distance >> 3) as u8);
+    } else if dist <= MAX_BUCKET_C_DISTANCE {
         // 0 0 1 L L L L L, five length bits over a base of 2, then a
         // 14-bit distance in the operand.
         if len <= 33 {
@@ -421,8 +439,9 @@ mod tests {
         }
     }
 
-    /// The boundary between the two match buckets. A distance of exactly
-    /// 16384 must go through bucket C; 16385 through bucket D. Getting
+    /// The boundary between the long-distance buckets C and D. A
+    /// distance of exactly 16384 must go through bucket C; 16385
+    /// through bucket D. Getting
     /// the comparison wrong by one produces a bucket-D token with a zero
     /// distance contribution, which IS the end-of-stream marker — so the
     /// stream would truncate silently rather than fail.

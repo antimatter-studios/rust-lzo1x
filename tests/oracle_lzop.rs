@@ -537,7 +537,7 @@ fn the_reference_reads_our_short_distance_matches() {
 }
 
 /// Back-reference distances at and either side of the boundary between
-/// the two match buckets this encoder uses.
+/// the long-distance match buckets this encoder uses.
 ///
 /// The boundary is where an off-by-one is silent rather than loud: a
 /// distance that should use the ≤16384 bucket, encoded in the other one,
