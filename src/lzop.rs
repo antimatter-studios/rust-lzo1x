@@ -65,7 +65,8 @@ pub mod flags {
     pub const CRC32_D: u32 = 0x0000_0100;
     /// Each compressed block carries the CRC-32 of its compressed bytes.
     pub const CRC32_C: u32 = 0x0000_0200;
-    /// The file is one part of several; not supported.
+    /// The file is one part of a multi-part archive: the members follow one
+    /// another, each with its own header and blocks.
     pub const MULTIPART: u32 = 0x0000_0400;
     /// A filter value follows the flags.
     pub const FILTER: u32 = 0x0000_0800;
@@ -301,6 +302,35 @@ pub fn read_header<R: Read>(input: &mut R) -> Result<Header, FileError> {
         Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Err(FileError::NotLzo),
         Err(e) => return Err(FileError::Io(e)),
     }
+    read_header_after_magic(input)
+}
+
+/// Read the next member's header after a multi-part member's end marker, or
+/// `None` when the input ends cleanly there.
+fn read_next_header<R: Read>(input: &mut R) -> Result<Option<Header>, FileError> {
+    let mut first = [0u8; 1];
+    loop {
+        match input.read(&mut first) {
+            Ok(0) => return Ok(None),
+            Ok(1) => break,
+            Ok(_) => unreachable!(),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(FileError::Io(e)),
+        }
+    }
+    if first[0] != MAGIC[0] {
+        return Err(FileError::NotLzo);
+    }
+    let mut rest = [0u8; 8];
+    input.read_exact(&mut rest)?;
+    if rest.as_slice() != &MAGIC[1..] {
+        return Err(FileError::NotLzo);
+    }
+    read_header_after_magic(input).map(Some)
+}
+
+/// Read and check the rest of a header whose magic has already been read.
+fn read_header_after_magic<R: Read>(input: &mut R) -> Result<Header, FileError> {
     let mut r = Recording {
         inner: input,
         seen: Vec::new(),
@@ -324,11 +354,6 @@ pub fn read_header<R: Read>(input: &mut R) -> Result<Header, FileError> {
     }
     let level = if newer { r.u8()? } else { 0 };
     let flags = r.u32()?;
-    if flags & flags::MULTIPART != 0 {
-        return Err(FileError::Header(
-            "a multi-part file is not supported".into(),
-        ));
-    }
     if flags & flags::FILTER != 0 {
         let _filter = r.u32()?;
     }
@@ -463,10 +488,28 @@ pub fn decompress<R: Read, W: Write>(
 /// a listing shows.
 pub fn scan<R: Read>(input: &mut R, header: &Header) -> Result<Totals, FileError> {
     let mut totals = Totals::default();
+    let mut header = header.clone();
+    loop {
+        scan_member(input, &header, &mut totals)?;
+        if header.flags & flags::MULTIPART == 0 {
+            return Ok(totals);
+        }
+        match read_next_header(input)? {
+            Some(next) => header = next,
+            None => return Ok(totals),
+        }
+    }
+}
+
+fn scan_member<R: Read>(
+    input: &mut R,
+    header: &Header,
+    totals: &mut Totals,
+) -> Result<(), FileError> {
     loop {
         let dst = read_u32(input)? as usize;
         if dst == 0 {
-            return Ok(totals);
+            return Ok(());
         }
         let src = read_u32(input)? as usize;
         check_sizes(totals.blocks, dst, src)?;
@@ -508,11 +551,33 @@ where
     F: FnMut(u64, &[u8]) -> Result<(), FileError>,
 {
     let mut totals = Totals::default();
+    let mut header = header.clone();
+    loop {
+        blocks_member(input, &header, &mut totals, &mut each)?;
+        if header.flags & flags::MULTIPART == 0 {
+            return Ok(totals);
+        }
+        match read_next_header(input)? {
+            Some(next) => header = next,
+            None => return Ok(totals),
+        }
+    }
+}
+
+fn blocks_member<R: Read, F>(
+    input: &mut R,
+    header: &Header,
+    totals: &mut Totals,
+    each: &mut F,
+) -> Result<(), FileError>
+where
+    F: FnMut(u64, &[u8]) -> Result<(), FileError>,
+{
     loop {
         let index = totals.blocks;
         let dst = read_u32(input)? as usize;
         if dst == 0 {
-            return Ok(totals);
+            return Ok(());
         }
         let src = read_u32(input)? as usize;
         check_sizes(index, dst, src)?;
@@ -630,5 +695,95 @@ mod tests {
             decompress(&mut r, &mut io::sink(), &header),
             Err(FileError::Truncated)
         ));
+    }
+
+    /// Two complete `.lzo` members back to back, both marked MULTIPART.
+    fn multipart_file() -> (Vec<u8>, Vec<u8>, Vec<u8>, usize) {
+        let first: Vec<u8> = (0..100u32).map(|i| (i % 251) as u8).collect();
+        let second: Vec<u8> = (0..700_000u32).map(|i| (i % 241) as u8).collect();
+
+        let mut first_header = Header::new(b"first", 0o100600, 1, 5);
+        first_header.flags |= flags::MULTIPART;
+        let mut file = Vec::new();
+        compress(&mut first.as_slice(), &mut file, &first_header).unwrap();
+        let split = file.len();
+
+        let mut second_header = Header::new(b"second", 0o100640, 2, 5);
+        second_header.flags |= flags::MULTIPART;
+        let mut second_part = Vec::new();
+        compress(&mut second.as_slice(), &mut second_part, &second_header).unwrap();
+        file.extend_from_slice(&second_part);
+        (file, first, second, split)
+    }
+
+    #[test]
+    fn a_multipart_file_round_trips_and_damage_is_found() {
+        let (file, first, second, split) = multipart_file();
+
+        let mut r = file.as_slice();
+        let header = read_header(&mut r).expect("a multi-part header must be accepted");
+        assert_eq!(header.flags & flags::MULTIPART, flags::MULTIPART);
+        let mut out = Vec::new();
+        let totals = decompress(&mut r, &mut out, &header).unwrap();
+        let mut expected = first.clone();
+        expected.extend_from_slice(&second);
+        assert_eq!(out, expected);
+        assert_eq!(totals.uncompressed, expected.len() as u64);
+        assert_eq!(totals.blocks, 4);
+        assert_eq!(totals.compressed, {
+            let mut r = file.as_slice();
+            let header = read_header(&mut r).unwrap();
+            scan(&mut r, &header).unwrap().compressed
+        });
+
+        let mut r = file.as_slice();
+        let header = read_header(&mut r).unwrap();
+        assert_eq!(scan(&mut r, &header).unwrap(), totals);
+
+        // The second member's header checksum is checked.
+        let mut damaged = file.clone();
+        let second_header_len = 38 + b"second".len();
+        damaged[split + second_header_len - 1] ^= 1;
+        let mut r = damaged.as_slice();
+        let header = read_header(&mut r).unwrap();
+        assert!(matches!(
+            decompress(&mut r, &mut io::sink(), &header),
+            Err(FileError::Checksum { .. })
+        ));
+        let mut r = damaged.as_slice();
+        let header = read_header(&mut r).unwrap();
+        assert!(matches!(
+            scan(&mut r, &header),
+            Err(FileError::Checksum { .. })
+        ));
+
+        // The second member's first block checksum is checked.
+        let mut damaged = file.clone();
+        damaged[split + second_header_len + 8] ^= 1;
+        let mut r = damaged.as_slice();
+        let header = read_header(&mut r).unwrap();
+        assert!(matches!(
+            decompress(&mut r, &mut io::sink(), &header),
+            Err(FileError::Checksum { .. })
+        ));
+
+        // A cut through the next header, its block header, or its end marker
+        // is a truncated part.
+        for (what, cut) in [
+            ("header", split + 3),
+            ("block", split + second_header_len + 8),
+            ("end marker", file.len() - 2),
+        ] {
+            let truncated = &file[..cut];
+            let mut r = truncated;
+            let header = read_header(&mut r).unwrap();
+            assert!(
+                matches!(
+                    decompress(&mut r, &mut io::sink(), &header),
+                    Err(FileError::Truncated)
+                ),
+                "{what}: truncated part was not reported as truncated"
+            );
+        }
     }
 }
