@@ -164,7 +164,8 @@ fn what_lzop_writes_as_a_multipart_archive_lzo1x_tests_lists_and_decompresses() 
     std::fs::write(&archive, &made.stdout).unwrap();
 
     ok(lzo1x().arg("-t").arg(&archive));
-    let listed = String::from_utf8_lossy(&ok(lzo1x().arg("-l").arg(&archive)).stdout).into_owned();
+    let listed = String::from_utf8_lossy(&ok(lzo1x().args(["-l", "--text"]).arg(&archive)).stdout)
+        .into_owned();
     let total: usize = parts.iter().map(|(_, bytes)| bytes.len()).sum();
     assert!(
         listed.contains(&format!("\t{total}\t")),
