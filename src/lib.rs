@@ -9,7 +9,8 @@
 //! [`compress`] encodes raw LZO1X blocks with this crate's own encoder, a
 //! deliberate subset of the grammar; [`decompress`] decodes any stream
 //! that follows the grammar, and [`decompress_with_len`] also reports how
-//! many input bytes the stream used. The [`lzop`] module reads and writes
+//! many input bytes the stream used. [`decompress_into`] does the same into
+//! a buffer the caller keeps. The [`lzop`] module reads and writes
 //! `.lzo` files — the container the reference `lzop` tool reads and
 //! writes — with per-block checksums and the file's name, mode and
 //! modification time.
@@ -160,6 +161,13 @@ const MAX_EXTENDED_LENGTH: usize = 1 << 24;
 /// argument can ask for; the real limit is still enforced per copy.
 const INITIAL_CAPACITY_CAP: usize = 1 << 20;
 
+/// Shorter copies move this many bytes too, which saves a call to `memcpy`.
+/// The output that follows overwrites the excess.
+const SHORT_COPY: usize = 16;
+
+/// How far the output is zeroed past a match, as room for short copies.
+const ZEROED_AHEAD: usize = 1024;
+
 /// Base distance for the `0 0 0 1 H L L L` long-distance match bucket.
 /// A token in that bucket whose distance contribution above this base is
 /// zero is the end-of-stream marker rather than a match; its length bits
@@ -230,21 +238,53 @@ pub fn decompress(input: &[u8], max_out: usize) -> Result<Vec<u8>> {
 ///
 /// The same as [`decompress`].
 pub fn decompress_with_len(input: &[u8], max_out: usize) -> Result<(Vec<u8>, usize)> {
+    let mut out = Vec::with_capacity(max_out.min(INITIAL_CAPACITY_CAP));
+    let used = decompress_into(input, max_out, &mut out)?;
+    Ok((out, used))
+}
+
+/// Decompress an LZO1X stream into `out`, reusing its allocation.
+///
+/// Replaces the contents of `out` and returns the number of input bytes
+/// used.
+///
+/// # Errors
+///
+/// The same as [`decompress`].
+pub fn decompress_into(input: &[u8], max_out: usize, out: &mut Vec<u8>) -> Result<usize> {
+    out.clear();
+    out.reserve(max_out.min(INITIAL_CAPACITY_CAP));
     let mut d = Decoder {
         input,
         ip: 0,
-        out: Vec::with_capacity(max_out.min(INITIAL_CAPACITY_CAP)),
+        out,
+        op: 0,
         max_out,
     };
-    d.run()?;
-    Ok((d.out, d.ip))
+    let result = d.run();
+    let (ip, op) = (d.ip, d.op);
+    out.truncate(op);
+    result.map(|()| ip)
 }
 
 struct Decoder<'a> {
     input: &'a [u8],
     ip: usize,
-    out: Vec<u8>,
+    /// The output up to `op`, then room for short copies. Never longer than
+    /// `max_out`.
+    out: &'a mut Vec<u8>,
+    op: usize,
     max_out: usize,
+}
+
+/// Fill `out` by repeating its first `period` bytes.
+fn repeat(out: &mut [u8], period: usize) {
+    let mut filled = period;
+    while filled < out.len() {
+        let n = filled.min(out.len() - filled);
+        out.copy_within(..n, filled);
+        filled += n;
+    }
 }
 
 impl Decoder<'_> {
@@ -290,32 +330,60 @@ impl Decoder<'_> {
     }
 
     /// Copy a back-reference of `len` bytes from `dist` bytes behind the
-    /// current end of output. Overlapping copies are byte-at-a-time (the
-    /// classic LZ77 self-referential run), so `dist < len` is legal and
-    /// is how the format encodes byte runs.
+    /// current end of output. An overlapping copy (the classic LZ77
+    /// self-referential run) repeats those `dist` bytes, so `dist < len`
+    /// is legal and is how the format encodes byte runs.
+    #[inline(always)]
     fn copy_match(&mut self, dist: usize, len: usize) -> Result<()> {
-        if dist == 0 || dist > self.out.len() {
+        if dist == 0 || dist > self.op {
             return Err(E);
         }
-        if self.out.len() + len > self.max_out {
+        if len <= SHORT_COPY && len <= dist && self.op + SHORT_COPY <= self.out.len() {
+            let start = self.op - dist;
+            self.out.copy_within(start..start + SHORT_COPY, self.op);
+            self.op += len;
+            return Ok(());
+        }
+        let end = self.op + len;
+        if end > self.max_out {
             return Err(E);
         }
-        let start = self.out.len() - dist;
-        for src in start..start + len {
-            let b = self.out[src];
-            self.out.push(b);
+        if end > self.out.len() {
+            let room = end.saturating_add(ZEROED_AHEAD).min(self.max_out);
+            self.out.resize(room, 0);
         }
+        repeat(&mut self.out[self.op - dist..end], dist);
+        self.op = end;
         Ok(())
     }
 
     /// Copy `n` literal bytes straight from the input to the output.
+    #[inline(always)]
     fn copy_literals(&mut self, n: usize) -> Result<()> {
-        if self.out.len() + n > self.max_out {
+        if n <= SHORT_COPY {
+            if let (Some(src), Some(dst)) = (
+                self.input.get(self.ip..self.ip + SHORT_COPY),
+                self.out.get_mut(self.op..self.op + SHORT_COPY),
+            ) {
+                dst.copy_from_slice(src);
+                self.ip += n;
+                self.op += n;
+                return Ok(());
+            }
+        }
+        if self.op + n > self.max_out {
             return Err(E);
         }
         let end = self.ip.checked_add(n).ok_or(E)?;
         let slice = self.input.get(self.ip..end).ok_or(E)?;
-        self.out.extend_from_slice(slice);
+        if let Some(dst) = self.out.get_mut(self.op..self.op + n) {
+            dst.copy_from_slice(slice);
+        } else {
+            // Appending saves zeroing the room first.
+            self.out.truncate(self.op);
+            self.out.extend_from_slice(slice);
+        }
+        self.op += n;
         self.ip = end;
         Ok(())
     }
@@ -344,16 +412,12 @@ impl Decoder<'_> {
 
             if t >= 16 {
                 // Match instruction. Decode by the top set bit.
-                let (len, dist, new_state) = if t >= 128 {
+                let (len, dist, new_state) = if t >= 64 {
                     // 1 L L D D D S S — 5..=8 byte match, short distance.
-                    let h = self.next()? as usize;
-                    let len = 5 + ((t >> 5) & 3) as usize;
-                    let dist = (h << 3) + ((t >> 2) & 7) as usize + 1;
-                    (len, dist, (t & 3) as usize)
-                } else if t >= 64 {
                     // 0 1 L D D D S S — 3..=4 byte match, short distance.
+                    // The top three bits count from 2 to 7 across both.
                     let h = self.next()? as usize;
-                    let len = 3 + ((t >> 5) & 1) as usize;
+                    let len = (t >> 5) as usize + 1;
                     let dist = (h << 3) + ((t >> 2) & 7) as usize + 1;
                     (len, dist, (t & 3) as usize)
                 } else if t >= 32 {
@@ -821,5 +885,122 @@ mod tests {
     fn all_zeros_terminates() {
         let stream = vec![0u8; 4096];
         assert_eq!(decompress(&stream, 1 << 16), Err(Error::Malformed));
+    }
+
+    #[test]
+    fn matches_agree_with_a_byte_at_a_time_copy() {
+        let literals: Vec<u8> = (0..40).collect();
+        for dist in 1..=literals.len() {
+            for len in 3..=33 {
+                let mut stream = vec![17 + literals.len() as u8];
+                stream.extend_from_slice(&literals);
+                // 0 0 1 L L L L L over a base of 2, then dist - 1 above SS = 3.
+                stream.extend_from_slice(&[0x20 | (len as u8 - 2), (dist as u8 - 1) << 2 | 3, 0]);
+                stream.extend_from_slice(b"xyz");
+                stream.extend_from_slice(&EOS);
+
+                let mut expected = literals.clone();
+                for _ in 0..len {
+                    expected.push(expected[expected.len() - dist]);
+                }
+                expected.extend_from_slice(b"xyz");
+                for spare in 0..=20 {
+                    assert_eq!(
+                        decompress(&stream, expected.len() + spare).as_ref(),
+                        Ok(&expected),
+                        "len {len}, dist {dist}, spare {spare}"
+                    );
+                }
+                for bound in literals.len()..expected.len() {
+                    assert_eq!(
+                        decompress(&stream, bound),
+                        Err(Error::Malformed),
+                        "len {len}, dist {dist}, bound {bound}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn short_copies_agree_when_the_buffer_has_room() {
+        let literals: Vec<u8> = (0..40).collect();
+        // A 20-byte match at dist 40 grows the buffer 1 KiB past the
+        // output, so the instructions after it take the short-copy paths.
+        let setup = [0x20 | (20 - 2), (40 - 1) << 2, 0];
+        let mut expected_setup = literals.clone();
+        for _ in 0..20 {
+            expected_setup.push(expected_setup[expected_setup.len() - 40]);
+        }
+
+        for dist in 1..=literals.len() {
+            for len in 3..=16 {
+                let mut stream = vec![17 + literals.len() as u8];
+                stream.extend_from_slice(&literals);
+                stream.extend_from_slice(&setup);
+                stream.extend_from_slice(&[0x20 | (len as u8 - 2), ((dist - 1) << 2 | 3) as u8, 0]);
+                stream.extend_from_slice(b"xyz");
+                stream.extend_from_slice(&EOS);
+
+                let mut expected = expected_setup.clone();
+                for _ in 0..len {
+                    expected.push(expected[expected.len() - dist]);
+                }
+                expected.extend_from_slice(b"xyz");
+                for spare in 0..=20 {
+                    assert_eq!(
+                        decompress(&stream, expected.len() + spare).as_ref(),
+                        Ok(&expected),
+                        "len {len}, dist {dist}, spare {spare}"
+                    );
+                }
+            }
+        }
+
+        for n in 4..=16 {
+            let payload: Vec<u8> = (0..n as u8).map(|i| b'a' + i).collect();
+            let mut stream = vec![17 + literals.len() as u8];
+            stream.extend_from_slice(&literals);
+            stream.extend_from_slice(&setup);
+            stream.push((n - 3) as u8);
+            stream.extend_from_slice(&payload);
+            stream.extend_from_slice(&EOS);
+            // Padding after the marker lets the 16-byte literal copy read
+            // a full slice even when the run is shorter than 16 bytes.
+            stream.extend_from_slice(&[b'Z'; 32]);
+
+            let mut expected = expected_setup.clone();
+            expected.extend_from_slice(&payload);
+            for spare in 0..=20 {
+                assert_eq!(
+                    decompress(&stream, expected.len() + spare).as_ref(),
+                    Ok(&expected),
+                    "literal run {n}, spare {spare}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn output_far_larger_than_the_first_buffer_decodes() {
+        let plain = vec![7; 3 * INITIAL_CAPACITY_CAP + 3];
+        let packed = compress(&plain);
+        assert!(decompress(&packed, usize::MAX).unwrap() == plain);
+        assert!(decompress(&packed, plain.len()).unwrap() == plain);
+        assert_eq!(decompress(&packed, plain.len() - 1), Err(Error::Malformed));
+    }
+
+    #[test]
+    fn decompress_into_replaces_the_contents() {
+        let mut out = vec![b'?'; 100];
+        let stream = [21u8, b'a', b'b', b'c', b'd', 0x11, 0x00, 0x00, b'!'];
+        assert_eq!(decompress_into(&stream, 50, &mut out), Ok(8));
+        assert_eq!(out, b"abcd");
+        // The marker is missing, so only the literals were decoded.
+        assert_eq!(
+            decompress_into(&stream[..5], 50, &mut out),
+            Err(Error::Malformed)
+        );
+        assert_eq!(out, b"abcd");
     }
 }
