@@ -42,6 +42,9 @@
 
 use crate::{LONG_MATCH_DISTANCE_BASE, ZERO_RUN_INCREMENT};
 
+mod fast;
+pub use fast::compress_fast_into;
+
 /// Shortest run this encoder will emit as a match rather than as
 /// literals. Bucket C can express a 3-byte match; below that a match
 /// token costs more bytes than the literals it replaces.
@@ -341,12 +344,16 @@ mod tests {
     /// decoder is more permissive than the format in at least one place,
     /// so agreeing with it is necessary and nowhere near sufficient. The
     /// reference tool is the oracle that matters.
-    fn round_trip(input: &[u8]) {
+    pub(super) fn round_trip(input: &[u8]) {
         let packed = compress(input);
         let unpacked = decompress(&packed, input.len().max(1)).unwrap_or_else(|e| {
             panic!("compress produced a stream our own decoder rejects: {e:?}")
         });
         assert_eq!(unpacked, input, "round trip changed the bytes");
+
+        let mut packed = Vec::new();
+        compress_fast_into(input, &mut packed);
+        assert_eq!(decompress(&packed, input.len()).as_deref(), Ok(input));
     }
 
     #[test]
