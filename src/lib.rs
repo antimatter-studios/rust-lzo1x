@@ -144,12 +144,9 @@ const E: Error = Error::Malformed;
 /// to the running length.
 const ZERO_RUN_INCREMENT: usize = 255;
 
-/// Upper bound on a single extended length, as a defence against a
-/// corrupt all-zeros stream. This is not a format limit: the grammar
-/// permits arbitrarily long runs, but no real block is anywhere near
-/// 16 MiB, so a length beyond it means the input is garbage rather than
-/// merely large. Without this cap an all-zeros input loops until the
-/// length overflows.
+/// Lowest upper bound on a single extended length, as a defence against
+/// a corrupt all-zeros stream. A larger `max_out` raises it. Without this
+/// cap an all-zeros input loops until the length overflows.
 const MAX_EXTENDED_LENGTH: usize = 1 << 24;
 
 /// Ceiling on the buffer reserved before any input is validated.
@@ -273,16 +270,20 @@ impl Decoder<'_> {
     /// `base` is the length already accounted for by the command byte.
     /// Bounded so a corrupt all-zeros stream can't loop forever.
     fn extend_length(&mut self, base: usize) -> Result<usize> {
+        // An end-of-stream marker's length may exceed `max_out`. The
+        // ceiling keeps later sums from overflowing on 32 bits.
+        let limit = self
+            .max_out
+            .clamp(MAX_EXTENDED_LENGTH, isize::MAX as usize / 2);
         let mut len = base;
         loop {
             let b = self.next()?;
             if b != 0 {
                 return len.checked_add(b as usize).ok_or(E);
             }
-            // Cap the run length far below any legitimate block size so
-            // a corrupt stream is rejected early rather than looping.
+            // Reject a corrupt stream early rather than looping.
             len = len.checked_add(ZERO_RUN_INCREMENT).ok_or(E)?;
-            if len > MAX_EXTENDED_LENGTH {
+            if len > limit {
                 return Err(E);
             }
         }
@@ -800,6 +801,18 @@ mod tests {
     #[test]
     fn empty_input_errors() {
         assert_eq!(decompress(&[], 16), Err(Error::Malformed));
+    }
+
+    /// Every trigram is unique within the format's reach, so nothing matches.
+    #[test]
+    fn a_literal_run_above_16_mib_decodes() {
+        let input: Vec<u8> = (0..6_000_000u32)
+            .flat_map(|n| [n % 85, 85 + n / 85 % 85, 170 + n / 7225 % 85])
+            .map(|digit| digit as u8)
+            .collect();
+        let packed = compress(&input);
+        assert!(packed.len() > input.len(), "a match split the run");
+        assert!(decompress(&packed, input.len()).as_ref() == Ok(&input));
     }
 
     /// An all-zeros stream must terminate via the zero-run cap rather
