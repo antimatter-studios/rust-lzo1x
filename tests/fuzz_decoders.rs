@@ -133,6 +133,14 @@ fn targets() -> Vec<Target> {
                         stream.len()
                     ),
                 }
+                let mut packed = Vec::new();
+                lzo1x::compress_fast_into(stream, &mut packed);
+                assert_eq!(
+                    lzo1x::decompress(&packed, stream.len()).as_deref(),
+                    Ok(stream),
+                    "the fast mode did not return the input, at {} bytes",
+                    stream.len()
+                );
             },
         },
     ]

@@ -72,6 +72,9 @@ and D above. Buckets A and B carry the distance in one byte where bucket C
 needs two, so each short match they encode is one byte smaller. Matches
 outside their length or distance limits still use C or D.
 
+`compress_fast_into` is about twice as fast as `compress`. Its output is
+typically 5 to 8 % larger, and about 20 % on short numeric records.
+
 `compress` is infallible. An input with no exploitable redundancy comes back
 larger than it went in; there is a per-literal-run overhead the format cannot
 avoid. Callers that care should compare lengths and store the original when

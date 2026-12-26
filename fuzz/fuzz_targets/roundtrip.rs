@@ -15,4 +15,10 @@ fuzz_target!(|data: &[u8]| {
     let back = lzo1x::decompress(&packed, data.len())
         .expect("this crate must be able to decode its own output");
     assert_eq!(back, data, "compress then decompress lost the input");
+
+    let mut packed = Vec::new();
+    lzo1x::compress_fast_into(data, &mut packed);
+    let back = lzo1x::decompress(&packed, data.len())
+        .expect("this crate must be able to decode its own output");
+    assert_eq!(back, data, "the fast mode lost the input");
 });

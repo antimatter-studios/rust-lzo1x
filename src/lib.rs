@@ -7,7 +7,8 @@
 //! extents, JFFS2, and kernel crash dumps.
 //!
 //! [`compress`] encodes raw LZO1X blocks with this crate's own encoder, a
-//! deliberate subset of the grammar; [`decompress`] decodes any stream
+//! deliberate subset of the grammar, and [`compress_fast_into`] trades size
+//! for speed; [`decompress`] decodes any stream
 //! that follows the grammar, and [`decompress_with_len`] also reports how
 //! many input bytes the stream used. [`decompress_into`] does the same into
 //! a buffer the caller keeps. The [`lzop`] module reads and writes
@@ -110,7 +111,7 @@ use std::fmt;
 
 mod compress;
 pub mod lzop;
-pub use compress::compress;
+pub use compress::{compress, compress_fast_into};
 
 /// The single failure mode of the decoder: the input is not a
 /// well-formed LZO1X stream, or decoding it would exceed `max_out`.

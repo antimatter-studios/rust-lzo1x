@@ -401,19 +401,25 @@ fn adler32(data: &[u8]) -> u32 {
     (b << 16) | a
 }
 
-/// Compress `payload` with THIS crate, hand it to the reference, and
-/// require the original bytes back.
+/// Compress `payload` with both encoders of THIS crate, hand each stream to
+/// the reference, and require the original bytes back.
 ///
-/// Returns `false` when the check could not run, so a caller can tell a
+/// Returns `false` when a check could not run, so a caller can tell a
 /// skip from a pass.
 fn assert_reference_reads_our_stream(payload: &[u8]) -> bool {
+    let mut fast = Vec::new();
+    lzo1x::compress_fast_into(payload, &mut fast);
+    assert_reference_reads(&fast, payload)
+        & assert_reference_reads(&lzo1x::compress(payload), payload)
+}
+
+fn assert_reference_reads(block: &[u8], payload: &[u8]) -> bool {
     if Command::new("lzop").arg("--version").output().is_err() {
         eprintln!("lzop not installed — skipping");
         return false;
     }
 
-    let block = lzo1x::compress(payload);
-    let container = match wrap_lzop(&block, payload) {
+    let container = match wrap_lzop(block, payload) {
         Wrapped::Container(c) => c,
         Wrapped::NotRepresentable(why) => {
             eprintln!("skipping {} byte payload: {why}", payload.len());
