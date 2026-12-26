@@ -99,22 +99,17 @@ const MAX_BOOTSTRAP_LITERALS: usize = 255 - 17;
 const HASH_BITS: u32 = 13;
 const HASH_SIZE: usize = 1 << HASH_BITS;
 
-/// Knuth-style multiplicative hash of the three bytes at `p`.
+/// The three bytes at `pos`. Also reads the byte after them, which
+/// `MIN_TRAILING_LITERALS` keeps inside the input.
 #[inline]
-fn hash3(window: &[u8]) -> usize {
-    let key = ((window[0] as u32) << 16) | ((window[1] as u32) << 8) | (window[2] as u32);
-    (key.wrapping_mul(0x1E35_A7BD) >> (32 - HASH_BITS)) as usize
+fn key3(input: &[u8], pos: usize) -> u32 {
+    u32::from_be_bytes(input[pos..pos + 4].try_into().unwrap()) >> 8
 }
 
-/// One emitted instruction. Building the whole sequence before encoding
-/// it is what makes the trailing-literal rule expressible: a match token
-/// carries the length of the literal run that FOLLOWS it, so the encoder
-/// cannot emit a match until it knows what comes after.
-enum Token {
-    /// A back-reference, and the literal run that follows it.
-    Match { len: usize, dist: usize },
-    /// A literal run, given as a range into the input.
-    Literals { start: usize, len: usize },
+/// Knuth-style multiplicative hash of a [`key3`].
+#[inline]
+fn hash3(key: u32) -> usize {
+    (key.wrapping_mul(0x1E35_A7BD) >> (32 - HASH_BITS)) as usize
 }
 
 /// Compress `input` into an LZO1X stream.
@@ -128,14 +123,8 @@ enum Token {
 /// The output always ends with a literal run and the end-of-stream
 /// marker, and [`crate::decompress`] will read it back.
 pub fn compress(input: &[u8]) -> Vec<u8> {
-    let tokens = parse(input);
-    emit(input, &tokens)
-}
-
-/// Walk the input, turning it into an alternating sequence of literal
-/// runs and matches.
-fn parse(input: &[u8]) -> Vec<Token> {
-    let mut tokens = Vec::new();
+    let mut out = Vec::with_capacity(input.len() / 2 + 64);
+    let mut previous = None;
     // Position + 1, so that zero means "nothing recorded here yet" and
     // the table needs no separate occupancy bitmap.
     let mut table = vec![0u32; HASH_SIZE];
@@ -148,7 +137,8 @@ fn parse(input: &[u8]) -> Vec<Token> {
     let mut literal_start = 0;
 
     while pos + MIN_MATCH <= search_end {
-        let slot = hash3(&input[pos..]);
+        let key = key3(input, pos);
+        let slot = hash3(key);
         let candidate = table[slot] as usize;
         table[slot] = (pos + 1) as u32;
 
@@ -156,7 +146,7 @@ fn parse(input: &[u8]) -> Vec<Token> {
             .checked_sub(1)
             .map(|c| (c, pos - c))
             .filter(|&(_, dist)| dist > 0 && dist <= MAX_DISTANCE)
-            .filter(|&(c, _)| input[c..c + MIN_MATCH] == input[pos..pos + MIN_MATCH]);
+            .filter(|&(c, _)| key3(input, c) == key);
 
         let Some((candidate, dist)) = found else {
             pos += 1;
@@ -169,32 +159,21 @@ fn parse(input: &[u8]) -> Vec<Token> {
             continue;
         }
 
-        if pos > literal_start {
-            tokens.push(Token::Literals {
-                start: literal_start,
-                len: pos - literal_start,
-            });
-        }
-        tokens.push(Token::Match { len, dist });
+        emit_run(&mut out, previous, &input[literal_start..pos]);
+        previous = Some((len, dist));
 
         // Record the interior positions too, so a later match can point
         // into the middle of this one.
         for interior in pos + 1..pos + len {
-            if interior + MIN_MATCH <= input.len() {
-                table[hash3(&input[interior..])] = (interior + 1) as u32;
-            }
+            table[hash3(key3(input, interior))] = (interior + 1) as u32;
         }
         pos += len;
         literal_start = pos;
     }
 
-    if literal_start < input.len() {
-        tokens.push(Token::Literals {
-            start: literal_start,
-            len: input.len() - literal_start,
-        });
-    }
-    tokens
+    emit_run(&mut out, previous, &input[literal_start..]);
+    emit_end_of_stream(&mut out);
+    out
 }
 
 /// How far the bytes at `candidate` and `pos` agree, bounded so the
@@ -202,59 +181,41 @@ fn parse(input: &[u8]) -> Vec<Token> {
 /// what one length field should carry.
 fn match_length(input: &[u8], candidate: usize, pos: usize, search_end: usize) -> usize {
     let limit = (search_end - pos).min(MAX_MATCH);
+    let earlier = &input[candidate..candidate + limit];
+    let later = &input[pos..pos + limit];
     let mut len = 0;
-    while len < limit && input[candidate + len] == input[pos + len] {
+    for (a, b) in earlier.as_chunks().0.iter().zip(later.as_chunks().0) {
+        let diff = u64::from_le_bytes(*a) ^ u64::from_le_bytes(*b);
+        if diff != 0 {
+            return len + (diff.trailing_zeros() / 8) as usize;
+        }
+        len += 8;
+    }
+    while len < limit && earlier[len] == later[len] {
         len += 1;
     }
     len
 }
 
-/// Turn the token sequence into bytes.
-fn emit(input: &[u8], tokens: &[Token]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(input.len() / 2 + 64);
-    let mut index = 0;
-
+/// Write the match `previous` (length, distance) and the literals after it.
+///
+/// A match token carries the length of the literal run that FOLLOWS it,
+/// so the encoder cannot emit a match until it knows what comes after.
+fn emit_run(out: &mut Vec<u8>, previous: Option<(usize, usize)>, literals: &[u8]) {
     // The stream opens with a literal run if there is one, and its
     // encoding is not the same as a mid-stream run's: there is no
     // preceding match to have set the decoder's state, so the first
     // command byte is read as a length directly.
-    if let Some(Token::Literals { start, len }) = tokens.first() {
-        emit_leading_literals(&mut out, &input[*start..*start + *len]);
-        index = 1;
+    let Some((len, dist)) = previous else {
+        return emit_leading_literals(out, literals);
+    };
+    if literals.len() <= MAX_INLINE_LITERALS {
+        emit_match(out, len, dist, literals.len());
+        out.extend_from_slice(literals);
+    } else {
+        emit_match(out, len, dist, 0);
+        emit_literal_run(out, literals);
     }
-
-    while index < tokens.len() {
-        let Token::Match { len, dist } = tokens[index] else {
-            // Two literal runs cannot be adjacent — `parse` alternates —
-            // so reaching here would mean the token stream is malformed.
-            unreachable!("literal run not preceded by a match");
-        };
-
-        // How many literals follow decides how this match is encoded, so
-        // it has to be known before the token is written.
-        let following = match tokens.get(index + 1) {
-            Some(Token::Literals { start, len }) => Some((*start, *len)),
-            _ => None,
-        };
-        let (lit_start, lit_len) = following.unwrap_or((0, 0));
-        let inline = if lit_len <= MAX_INLINE_LITERALS {
-            lit_len
-        } else {
-            0
-        };
-
-        emit_match(&mut out, len, dist, inline);
-        if inline > 0 {
-            out.extend_from_slice(&input[lit_start..lit_start + inline]);
-        } else if lit_len > 0 {
-            emit_literal_run(&mut out, &input[lit_start..lit_start + lit_len]);
-        }
-
-        index += if following.is_some() { 2 } else { 1 };
-    }
-
-    emit_end_of_stream(&mut out);
-    out
 }
 
 /// The stream's opening literal run.
@@ -630,5 +591,15 @@ mod tests {
             OLD_LENGTH - ELIGIBLE_MATCHES,
             "expected one byte saved for each of the {ELIGIBLE_MATCHES} short matches"
         );
+    }
+
+    #[test]
+    fn match_length_stops_at_the_first_difference_and_at_the_end() {
+        for len in 0..=40 {
+            let mut input = [b'a'; 100];
+            assert_eq!(match_length(&input, 0, 50, 50 + len), len);
+            input[50 + len] = b'b';
+            assert_eq!(match_length(&input, 0, 50, 97), len);
+        }
     }
 }
