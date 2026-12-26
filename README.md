@@ -46,7 +46,8 @@ gives this crate dependencies: the library has none.
 
 `--raw` is a raw block: no container, no framing. That is what a Btrfs extent or
 a SquashFS block holds, and what the library's `compress` and `decompress` take
-and return.
+and return. `decompress_into` does what `decompress` does in a buffer the
+caller keeps.
 
 ## Scope
 
