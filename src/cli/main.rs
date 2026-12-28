@@ -463,7 +463,9 @@ fn decompress_file(
             }
         }
     };
-    let mode = header.mode & 0o7777;
+    // Never restore privilege-bearing special bits from an archive: only
+    // the ordinary 0o777 permission bits are the file's to receive.
+    let mode = header.mode & 0o777;
     if mode != 0 {
         let _ = out.set_permissions(std::fs::Permissions::from_mode(mode));
     }

@@ -500,6 +500,29 @@ fn concurrent_creation_of_the_same_output_has_one_winner() {
 }
 
 #[test]
+fn restoring_an_archive_does_not_grant_special_mode_bits() {
+    let dir = scratch("special-mode-bits");
+    let file = dir.join("special.bin");
+    let bytes = payload(1000, 17);
+    // A believable attacker-supplied archive: compression writes the file's
+    // full mode, including setuid, setgid and sticky, into the header.
+    write_file(&file, &bytes, 0o7755, 1_700_000_000);
+    ok(lzo1x().arg(&file));
+    let lzo = dir.join("special.bin.lzo");
+    assert!(lzo.is_file(), "no {}", lzo.display());
+
+    ok(lzo1x().arg("-d").arg(&lzo));
+    assert_eq!(std::fs::read(&file).unwrap(), bytes, "different bytes");
+    let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o755, "permission bits were not restored");
+    assert_eq!(
+        mode & 0o7000,
+        0,
+        "restoring granted setuid/setgid/sticky bits: {mode:#o}"
+    );
+}
+
+#[test]
 fn raw_output_is_not_replaced_without_force() {
     let dir = scratch("raw-force");
     let file = dir.join("in.bin");
