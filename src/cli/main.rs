@@ -18,9 +18,10 @@
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use clap::{value_parser, Arg, ArgAction, ArgMatches, Command as Cmd};
 use fs_core::cli::{self, CliError, Json, Outcome, Tool};
@@ -231,12 +232,118 @@ fn run(m: &ArgMatches) -> Result<Outcome, CliError> {
     Ok(Outcome::report(Json::object([("files", Json::Arr(done))])).with_text(String::new()))
 }
 
-/// Open `path` for writing, refusing to replace a file unless forced.
-fn create(path: &Path, force: bool) -> Result<File, CliError> {
-    if !force && path.exists() {
-        return Err(fail(path, "exists; use -f to overwrite it"));
+/// A newly created CLI output.
+///
+/// Without `force` the destination is opened once with `create_new`, so an
+/// existing path - including a dangling symlink - is refused atomically.
+/// With `force` the bytes go to a private temporary file beside the
+/// destination and only replace it when `commit` renames it into place:
+/// the rename replaces a symlink itself rather than its target, and a
+/// failed write leaves the old destination in place.
+struct CreatedOutput {
+    target: PathBuf,
+    temp: Option<PathBuf>,
+    file: Option<File>,
+}
+
+static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+
+impl CreatedOutput {
+    fn create(path: &Path, force: bool) -> Result<Self, CliError> {
+        let mut options = File::options();
+        options.write(true).create_new(true).mode(0o666);
+        if !force {
+            return match options.open(path) {
+                Ok(file) => Ok(Self {
+                    target: path.to_path_buf(),
+                    temp: None,
+                    file: Some(file),
+                }),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    Err(fail(path, "exists; use -f to overwrite it"))
+                }
+                Err(e) => Err(fail(path, e)),
+            };
+        }
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let name = path
+            .file_name()
+            .ok_or_else(|| fail(path, "not a file name"))?;
+        for _ in 0..1000 {
+            let mut tmp_name = OsString::from(".");
+            tmp_name.push(name);
+            tmp_name.push(format!(
+                ".tmp-{}-{}",
+                std::process::id(),
+                NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+            ));
+            let tmp = parent.join(tmp_name);
+            match options.open(&tmp) {
+                Ok(file) => {
+                    // Keep the mode an existing regular destination had, as
+                    // truncating it in place used to do. Callers that know
+                    // the final mode set it before commit.
+                    if let Ok(meta) = std::fs::symlink_metadata(path) {
+                        if meta.is_file() {
+                            let _ = file.set_permissions(meta.permissions());
+                        }
+                    }
+                    return Ok(Self {
+                        target: path.to_path_buf(),
+                        temp: Some(tmp),
+                        file: Some(file),
+                    });
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(fail(path, e)),
+            }
+        }
+        Err(fail(path, "could not create a temporary output file"))
     }
-    File::create(path).map_err(|e| fail(path, e))
+
+    fn set_permissions(&self, permissions: std::fs::Permissions) -> io::Result<()> {
+        self.file
+            .as_ref()
+            .expect("output open")
+            .set_permissions(permissions)
+    }
+
+    fn set_modified(&self, time: std::time::SystemTime) -> io::Result<()> {
+        self.file.as_ref().expect("output open").set_modified(time)
+    }
+
+    fn commit(mut self) -> Result<(), CliError> {
+        drop(self.file.take());
+        if let Some(tmp) = self.temp.take() {
+            if let Err(e) = std::fs::rename(&tmp, &self.target) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(fail(&self.target, e));
+            }
+        }
+        Ok(())
+    }
+
+    fn abort(mut self) {
+        drop(self.file.take());
+        if let Some(tmp) = self.temp.take() {
+            let _ = std::fs::remove_file(tmp);
+        } else {
+            let _ = std::fs::remove_file(&self.target);
+        }
+    }
+}
+
+impl Write for CreatedOutput {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.file.as_mut().expect("output open").write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.as_mut().expect("output open").flush()
+    }
 }
 
 fn compress_file(
@@ -279,18 +386,24 @@ fn compress_file(
         s.push(SUFFIX);
         PathBuf::from(s)
     });
-    let mut out = BufWriter::new(create(&target, m.get_flag("force"))?);
-    let totals = lzop::compress(&mut input, &mut out, &header)
-        .and_then(|t| out.flush().map(|_| t).map_err(FileError::from))
-        .map_err(|e| {
-            let _ = std::fs::remove_file(&target);
-            fail(file, e)
-        })?;
-    drop(out);
-    let _ = std::fs::set_permissions(
-        &target,
-        std::fs::Permissions::from_mode(meta.permissions().mode() & 0o7777),
-    );
+    let mut out = CreatedOutput::create(&target, m.get_flag("force"))?;
+    let totals = {
+        let mut writer = BufWriter::new(&mut out);
+        match lzop::compress(&mut input, &mut writer, &header)
+            .and_then(|t| writer.flush().map(|_| t).map_err(FileError::from))
+        {
+            Ok(totals) => totals,
+            Err(e) => {
+                drop(writer);
+                out.abort();
+                return Err(fail(file, e));
+            }
+        }
+    };
+    let _ = out.set_permissions(std::fs::Permissions::from_mode(
+        meta.permissions().mode() & 0o7777,
+    ));
+    out.commit()?;
     if !m.get_flag("keep") && output.is_none() {
         std::fs::remove_file(file).map_err(|e| fail(file, e))?;
     }
@@ -334,26 +447,31 @@ fn decompress_file(
         out.flush().map_err(|e| fail(file, e))?;
         return Ok(None);
     };
-    let mut out = BufWriter::new(create(&target, m.get_flag("force"))?);
+    let mut out = CreatedOutput::create(&target, m.get_flag("force"))?;
     // A file that fails a checksum part-way is removed, not left half
     // written beside a reason.
-    let totals = lzop::decompress(&mut input, &mut out, &header)
-        .and_then(|t| out.flush().map(|_| t).map_err(FileError::from))
-        .map_err(|e| {
-            let _ = std::fs::remove_file(&target);
-            fail(file, e)
-        })?;
-    drop(out);
+    let totals = {
+        let mut writer = BufWriter::new(&mut out);
+        match lzop::decompress(&mut input, &mut writer, &header)
+            .and_then(|t| writer.flush().map(|_| t).map_err(FileError::from))
+        {
+            Ok(totals) => totals,
+            Err(e) => {
+                drop(writer);
+                out.abort();
+                return Err(fail(file, e));
+            }
+        }
+    };
     let mode = header.mode & 0o7777;
     if mode != 0 {
-        let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode));
+        let _ = out.set_permissions(std::fs::Permissions::from_mode(mode));
     }
     if header.mtime != 0 {
-        if let Ok(f) = File::options().write(true).open(&target) {
-            let _ = f
-                .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(header.mtime));
-        }
+        let _ =
+            out.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(header.mtime));
     }
+    out.commit()?;
     if !m.get_flag("keep") && output.is_none() {
         std::fs::remove_file(file).map_err(|e| fail(file, e))?;
     }
@@ -453,8 +571,12 @@ fn raw(m: &ArgMatches, files: &[PathBuf], output: Option<&Path>) -> Result<Outco
     };
     match output {
         Some(path) => {
-            let mut file = create(path, m.get_flag("force"))?;
-            file.write_all(&out).map_err(|e| fail(path, e))?;
+            let mut file = CreatedOutput::create(path, m.get_flag("force"))?;
+            if let Err(e) = file.write_all(&out) {
+                file.abort();
+                return Err(fail(path, e));
+            }
+            file.commit()?;
             Ok(Outcome::report(Json::object([
                 (
                     "input",
