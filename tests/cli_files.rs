@@ -262,6 +262,243 @@ fn nothing_is_overwritten_or_guessed_at() {
     refused(lzo1x().arg(dir.join("absent")), "absent");
 }
 
+/// Create `out` as a symlink to `target`, then assert the tool neither
+/// writes through it nor truncates the target.
+fn symlink(target: &Path, link: &Path) {
+    std::os::unix::fs::symlink(target, link).unwrap();
+}
+
+#[test]
+fn output_symlinks_are_neither_followed_nor_clobbered() {
+    let dir = scratch("symlink-output");
+    let file = dir.join("data.bin");
+    let bytes = payload(20_000, 17);
+    write_file(&file, &bytes, 0o644, 1_700_000_000);
+    let sentinel = dir.join("sentinel");
+    std::fs::write(&sentinel, b"do not touch").unwrap();
+
+    // A pre-existing symlink at the default compressed path: refused
+    // without -f, and with -f the symlink itself is replaced.
+    let lzo = dir.join("data.bin.lzo");
+    symlink(&sentinel, &lzo);
+    refused(lzo1x().arg("-k").arg(&file), "exists");
+    assert_eq!(
+        std::fs::read(&sentinel).unwrap(),
+        b"do not touch",
+        "a refused compression wrote through the symlink"
+    );
+    assert!(
+        std::fs::symlink_metadata(&lzo)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "refused compression disturbed the symlink"
+    );
+    ok(lzo1x().args(["-k", "-f"]).arg(&file));
+    assert_eq!(
+        std::fs::read(&sentinel).unwrap(),
+        b"do not touch",
+        "-f compression truncated the symlink's target"
+    );
+    assert!(
+        std::fs::symlink_metadata(&lzo)
+            .unwrap()
+            .file_type()
+            .is_file(),
+        "-f compression left the output as a symlink"
+    );
+
+    // A dangling symlink is an existing output too: never follow it to
+    // create the target, refused without -f and replaced with -f.
+    let dangling_target = dir.join("created-through-symlink");
+    let dangling = dir.join("dangling.lzo");
+    symlink(&dangling_target, &dangling);
+    refused(
+        lzo1x().args(["-k", "-o"]).arg(&dangling).arg(&file),
+        "exists",
+    );
+    assert!(
+        !dangling_target.exists(),
+        "refused compression followed a dangling symlink and created its target"
+    );
+    ok(lzo1x().args(["-k", "-f", "-o"]).arg(&dangling).arg(&file));
+    assert!(
+        !dangling_target.exists(),
+        "-f compression followed a dangling symlink and created its target"
+    );
+    assert!(
+        std::fs::symlink_metadata(&dangling)
+            .unwrap()
+            .file_type()
+            .is_file(),
+        "-f compression left a dangling output symlink"
+    );
+
+    // Decompression to a symlink: same rules, no target truncation.
+    let decomp_sentinel = dir.join("decomp-sentinel");
+    std::fs::write(&decomp_sentinel, b"leave me alone").unwrap();
+    let out = dir.join("decoded.bin");
+    symlink(&decomp_sentinel, &out);
+    refused(
+        lzo1x().args(["-d", "-k", "-o"]).arg(&out).arg(&lzo),
+        "exists",
+    );
+    assert_eq!(std::fs::read(&decomp_sentinel).unwrap(), b"leave me alone");
+    ok(lzo1x().args(["-d", "-k", "-f", "-o"]).arg(&out).arg(&lzo));
+    assert_eq!(
+        std::fs::read(&decomp_sentinel).unwrap(),
+        b"leave me alone",
+        "-f decompression truncated the symlink's target"
+    );
+    assert_eq!(std::fs::read(&out).unwrap(), bytes);
+    assert!(std::fs::symlink_metadata(&out)
+        .unwrap()
+        .file_type()
+        .is_file());
+
+    // Raw mode shares the same output creation.
+    let raw_sentinel = dir.join("raw-sentinel");
+    std::fs::write(&raw_sentinel, b"raw sentinel").unwrap();
+    let raw_out = dir.join("raw.lzo1x");
+    symlink(&raw_sentinel, &raw_out);
+    refused(
+        lzo1x().arg("--raw").arg("-o").arg(&raw_out).arg(&file),
+        "exists",
+    );
+    assert_eq!(std::fs::read(&raw_sentinel).unwrap(), b"raw sentinel");
+    ok(lzo1x().args(["--raw", "-f", "-o"]).arg(&raw_out).arg(&file));
+    assert_eq!(
+        std::fs::read(&raw_sentinel).unwrap(),
+        b"raw sentinel",
+        "-f raw compression truncated the symlink's target"
+    );
+    assert!(std::fs::symlink_metadata(&raw_out)
+        .unwrap()
+        .file_type()
+        .is_file());
+    let raw_back = dir.join("raw-back.bin");
+    ok(lzo1x()
+        .args(["--raw", "-d", "--size"])
+        .arg(bytes.len().to_string())
+        .arg("-o")
+        .arg(&raw_back)
+        .arg(&raw_out));
+    assert_eq!(std::fs::read(&raw_back).unwrap(), bytes);
+}
+
+#[test]
+fn ordinary_outputs_are_created_and_forced_overwrites_replace_them() {
+    let dir = scratch("ordinary-overwrite");
+    let file = dir.join("plain.bin");
+    let bytes = payload(8_000, 23);
+    write_file(&file, &bytes, 0o640, 1_700_000_000);
+
+    let out = dir.join("chosen.lzo");
+    ok(lzo1x().args(["-k", "-o"]).arg(&out).arg(&file));
+    assert!(std::fs::symlink_metadata(&out)
+        .unwrap()
+        .file_type()
+        .is_file());
+
+    // Existing regular output: refused without -f, kept intact.
+    let before = std::fs::read(&out).unwrap();
+    refused(lzo1x().args(["-k", "-o"]).arg(&out).arg(&file), "exists");
+    assert_eq!(std::fs::read(&out).unwrap(), before);
+
+    // Forced overwrite replaces it with a valid archive.
+    ok(lzo1x().args(["-k", "-f", "-o"]).arg(&out).arg(&file));
+    let back = dir.join("back.bin");
+    ok(lzo1x().arg("-d").arg("-k").arg("-o").arg(&back).arg(&out));
+    assert_eq!(std::fs::read(&back).unwrap(), bytes);
+
+    // Forced decompression overwrites an existing regular file too.
+    write_file(&back, b"old contents", 0o600, 1_700_000_000);
+    refused(
+        lzo1x().arg("-d").arg("-k").arg("-o").arg(&back).arg(&out),
+        "exists",
+    );
+    assert_eq!(std::fs::read(&back).unwrap(), b"old contents");
+    ok(lzo1x().args(["-d", "-k", "-f", "-o"]).arg(&back).arg(&out));
+    assert_eq!(std::fs::read(&back).unwrap(), bytes);
+
+    // A failed forced decompression leaves no temporary output behind.
+    let bad = dir.join("bad.lzo");
+    std::fs::write(&bad, b"not an lzop file").unwrap();
+    write_file(&back, b"keep on failure", 0o600, 1_700_000_000);
+    refused(
+        lzo1x().args(["-d", "-k", "-f", "-o"]).arg(&back).arg(&bad),
+        "bad.lzo",
+    );
+    assert_eq!(std::fs::read(&back).unwrap(), b"keep on failure");
+    let leftovers: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .filter(|name| name.to_string_lossy().contains(".tmp-"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "failed decompression left temporary files: {leftovers:?}"
+    );
+}
+
+#[test]
+fn concurrent_creation_of_the_same_output_has_one_winner() {
+    let dir = scratch("concurrent-output");
+    let file = dir.join("input.bin");
+    let bytes = payload(200_000, 29);
+    write_file(&file, &bytes, 0o644, 1_700_000_000);
+    let out = dir.join("once.lzo1x");
+    for _ in 0..16 {
+        let _ = std::fs::remove_file(&out);
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let mut threads = Vec::new();
+        for _ in 0..8 {
+            let barrier = barrier.clone();
+            let file = file.clone();
+            let out = out.clone();
+            threads.push(std::thread::spawn(move || {
+                barrier.wait();
+                lzo1x()
+                    .arg("--raw")
+                    .arg("-o")
+                    .arg(&out)
+                    .arg(&file)
+                    .output()
+                    .expect("spawn lzo1x")
+            }));
+        }
+        let results: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+        let wins = results.iter().filter(|r| r.status.success()).count();
+        assert_eq!(
+            wins,
+            1,
+            "{} of 8 concurrent creators succeeded: {}",
+            wins,
+            results
+                .iter()
+                .map(|r| text(&r.stderr))
+                .collect::<Vec<_>>()
+                .join(" | ")
+        );
+        for r in results.iter().filter(|r| !r.status.success()) {
+            assert!(
+                text(&r.stderr).to_lowercase().contains("exists"),
+                "loser did not say the output exists: {}",
+                text(&r.stderr)
+            );
+        }
+        let back = dir.join("back.bin");
+        let _ = std::fs::remove_file(&back);
+        ok(lzo1x()
+            .args(["--raw", "-d", "--size"])
+            .arg(bytes.len().to_string())
+            .arg("-o")
+            .arg(&back)
+            .arg(&out));
+        assert_eq!(std::fs::read(&back).unwrap(), bytes);
+    }
+}
+
 #[test]
 fn raw_output_is_not_replaced_without_force() {
     let dir = scratch("raw-force");
