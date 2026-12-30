@@ -235,11 +235,12 @@ jobs:
 
       # A quiet tier keeps everything; it just does not print it. Without this
       # the transcript of a failing run dies with the runner, and the one-line
-      # verdict a failure prints names a log nobody can fetch. There is no
-      # upload-artifact anywhere else in this repository.
+      # verdict a failure prints names a log nobody can fetch. Every upload
+      # here calls rust-fs-core's action; tests/scripts/test-upload-artifact.sh
+      # refuses a direct actions/upload-artifact.
       - name: keep the tier logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: antimatter-studios/rust-fs-core/.github/actions/upload-artifact@latest
         with:
           name: tier-logs-${{ matrix.os }}
           path: tmp/logs/
@@ -290,6 +291,14 @@ jobs:
       - name: semver (quiet, budgeted)
         shell: bash
         run: bash ../rust-fs-core/scripts/tier.sh semver semver 40 4000 -- bash ../rust-fs-core/scripts/semver-check.sh
+      - name: Keep the tier logs
+        if: always()
+        uses: antimatter-studios/rust-fs-core/.github/actions/upload-artifact@latest
+        with:
+          name: logs-${{ github.job }}
+          path: tmp/logs/
+          if-no-files-found: warn
+          retention-days: 7
 
   # THE TOOL AS A USER GETS IT (#45). The CLI suites otherwise run the
   # binary cargo just built; here the release tarball is built with the
@@ -344,7 +353,7 @@ jobs:
           bash ../rust-fs-core/scripts/tier.sh "test (installed)" installed 40 2500 -- cargo test --locked --features cli --release --test cli --test cli_files --test oracle_lzop_files -- --include-ignored
           bash ../rust-fs-core/scripts/test-floor.sh installed 11
       - name: Keep the tier logs
-        uses: actions/upload-artifact@v4
+        uses: antimatter-studios/rust-fs-core/.github/actions/upload-artifact@latest
         if: always()
         with:
           name: logs-${{ github.job }}
